@@ -1,0 +1,19 @@
+# 生成物（実行結果・中間ファイル）
+/out/
+/out_*.log
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# ローカル設定・エディタ／エージェントの作業フォルダ
+docker/local.env
+.claude/
+.serena/
+
+# 開発時の内部メモ（公開リポジトリには含めない。手元に残す）
+/HANDOFF.md
+/CLAUDE.md
+# 初期の試作（公開リポジトリには含めない。手元に残す）
+/poc/

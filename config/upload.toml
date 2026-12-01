@@ -1,0 +1,13 @@
+# プリンタへのアップロードと展開の設定（python3 -m sla_autoprep.upload、WSL 側で実行。コンテナでは動かさない）。
+# 置き方: <remote_dir>[/<subdir>]/<zip の名前（拡張子なし）>/ に zip を展開する（gcode・連番 PNG・.klipper ＋ keep_zip なら zip）。
+# 手作業の置き方（gcodes/<フォルダ>/ などに zip を置いて展開）と同じ形。
+
+[upload]
+host = "sla-printer"                          # ~/.ssh/config の Host 名（例: HostName printer.local、User <ユーザー名>、IdentityFile ~/.ssh/<鍵>。README.md「プリンタへ送る」）
+remote_dir = "printer_data/gcodes"            # Moonraker の gcodes。リモートのホームからの相対（/ で始めれば絶対パス）
+subdir = "tests"                              # gcodes の下のフォルダ（"tests"）。空なら gcodes 直下。--subdir で上書き（--subdir "" で直下）
+staging_dir = "printer_data/.sla_autoprep_staging"   # 送信と展開の作業場所（gcodes の外。置き場所と同じファイルシステムなら最後の mv が一瞬で済む）
+keep_zip = true                               # 展開したフォルダに zip も残す（手作業の置き方と同じ）
+replace = false                               # 同名のフォルダがあるとき置き換える（印刷中・一時停止中のフォルダは置き換えない）。--replace で上書き
+moonraker_url = "http://localhost:7125"       # プリンタ上から見た Moonraker（印刷中かどうかの判定に使う）
+connect_timeout_s = 10                        # ssh の接続待ち（秒）

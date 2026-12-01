@@ -1,0 +1,31 @@
+# ジョブ設定の例（python -m sla_autoprep run --job <このファイル>）。
+# 入出力フォルダ（例: Windows の C:\Users\<ユーザー名>\Documents\sla-autoprep。docker/local.env の SLA_DATA_DIR）の in\ に STL と一緒に置き、WSL で
+#   docker/run.sh python -m sla_autoprep run --job /data/in/job.toml
+# を実行すると入出力フォルダの out\ に <name>_p1.zip と <name>_p1_report.md / .json が出る。
+# 相対パスは job.toml のあるディレクトリ → 現在ディレクトリ（コンテナでは /work）→ リポジトリ直下 の順で探す。
+
+[job]
+name = "job"                  # 出力のベース名。<out_dir>/job_p1.zip、job_p1_report.md、job_summary.json になる
+out_dir = "../out"            # 出力先。省略時は job.toml の 1 つ上の out/（/data/in/job.toml なら /data/out）
+rules = "config/rules.toml"               # prep の設定（配置・本数ルール・検査）。省略時はリポジトリの config/rules.toml
+postprocess = "config/postprocess.toml"   # 後処理の設定（Erode・マスク・露光・待機・分割）。省略時はリポジトリの config/postprocess.toml
+# workers = 0                 # 後処理の並列数（0 = CPU 数）。省略時は postprocess.toml の run.workers
+# erode = 2                   # 後処理の Erode [px]。サポートは同じだけ太らせて打ち消す。省略時は postprocess.toml（1）。--erode が優先
+
+# 部品。file は STL（job.toml からの相対パスか絶対パス。日本語名も可）、count は個数（省略時 1）。
+# 向きは STL のまま使う（Z 軸回りも回さない。rules.toml の placement.rotations_deg）。入りきらない分は次のプレート（_p2）になる。
+[[parts]]
+file = "block.stl"
+count = 2
+
+[[parts]]
+file = "knob.stl"
+count = 3
+
+[[parts]]
+file = "bracket_tilt.stl"
+count = 2
+
+[[parts]]
+file = "ring.stl"
+count = 3

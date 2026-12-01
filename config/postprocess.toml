@@ -1,0 +1,213 @@
+# sla_autoprep.postprocess の設定（UVtools が出した Klipper (Mono) zip の後処理）
+#
+# 使い方: python -m sla_autoprep.postprocess --config config/postprocess.toml in.zip out.zip
+# 既定値はすべて現行の後処理 ScriptCustomProcessing.cs（UVtools スクリプト。作者の手元の元実装で、公開リポジトリには含めていない）と、
+# 現行の Chitubox 出力（.goo ヘッダ）から取った。層番号は 0 始まり（層 0 = 1.png）。
+# end_layer に -1 を書くと最終層。各ステップは enabled = false で止められる。
+# 処理順: 画像（Erode → マスク → 段階 Dilate、1 層目のベタ塗り）、gcode（露光 → 待機とリフト → M1400 分割 → M73/ヘッダ更新）。
+
+[image]
+enabled = true
+# 出力 PNG の zlib 圧縮レベル 0〜9（画質には無関係。小さいほど速く、大きいほど小さい）。
+# 実測（529 層、32 並列）: 1 → 111 MB / 23 s、3 → 108 MB / 20 s、6 → 81 MB / 25 s（入力 60 MB）。
+png_compression = 6
+
+[image.erode]
+# ステップ 1: 3x3 矩形カーネルで収縮（CvInvoke.Erode, BorderType.Reflect101）。
+# 現行値: ErodeIterations = 1 px、ImageProcessStartLayer = 3（層 3 から最終層まで）
+# iterations はコマンドラインの --erode N（python -m sla_autoprep run --erode 2 など）で差し替えられる。そのとき prep がサポートだけ
+# 同じだけ太らせるので、Erode 後のサポートの太さは変わらずモデルだけ縮む（rules.toml [support] erode_base_px / erode_grow_mm_per_px）。
+# 1 px 増やすと外形は縦横の縁で X 0.038 / Y 0.048 mm（両側）、丸い断面は径で平均 0.055 mm 小さくなる（画素 19×24 µm）
+enabled = true
+start_layer = 3
+end_layer = -1
+iterations = 1
+
+[image.mask]
+# ステップ 2: グレーのマスク画像を乗算（CvInvoke.Multiply(mat, mask, mat, 1/255)。解像度が違えばリサイズ）。
+# 現行値: 層 3 から最終層まで（Erode と同じ範囲）。マスクは mask_strength_0.4.png（11520x5120、8 bit グレー）。
+# path はこのファイルからの相対パス。
+enabled = true
+path = "mask_strength_0.4.png"
+start_layer = 3
+end_layer = -1
+
+[image.dilate]
+# ステップ 3.5: 段階 Dilate（3x3 矩形、Reflect101）。end_layer を 1 回、start_layer を (end-start+1) 回とする線形段階。
+# 現行値: 層 3〜19（層 19 = 1 px、層 18 = 2 px、…、層 3 = 17 px。スクリプトの const dilateStartLayer/dilateEndLayer）
+enabled = true
+start_layer = 3
+end_layer = 19
+
+[first_layer_fill]
+# ラフト（PrusaSlicer のパッドをやめ、1 層目のベタ塗りを数層分のラフトに拡張。節名は互換のため据え置き）。
+# 層 layer（既定 0 = 1.png）から N 層（layer〜layer+N−1）の画像に、ラフト領域を OR で重ねる（元の画像にあるサポートの足などは残る）。
+# N は thickness_mm / 層厚（gcode の ;LayerHeight:、四捨五入、最低 1。既定 0.5 mm / 0.05 mm = 10 層）か layers のどちらか一方で指定（両方はエラー）。
+# ラフト領域 = 「すべてのサポートが乗る範囲」= 全層の画像の論理和（モデル＋サポートの投影）の外接矩形を、各辺 margin_mm 広げ、
+# 表示領域の内側にクリップした矩形（shape = "bbox"）。全ラフト層で同じ矩形。mm → px は gcode の MSLA_DISPLAY_VALIDATE PIXEL=0.019,0.024（19×24 µm、縦横別）で換算。
+# OR は画像処理（Erode / マスク / 段階 Dilate）の**後**に行うので、ラフト層（既定 0〜9）に画像処理が掛かっても矩形の縁は縮まず切れ目の幅も保たれる。
+# 切れ目（全ラフト層に入れる）: 幅 cut_width_mm の帯を 1 本、矩形の端から端まで黒（未露光）にする。cut_axis = "x" なら帯は X 方向（画像の長辺方向）に走る
+# （幅は Y 方向 = 1.0 mm ≒ 42 px）。"y" ならその逆。
+# 位置 cut_position: "display_center" = 印刷領域全体（表示領域 122.88 mm）の Y 中央 61.44 mm に固定
+# （1.0 mm なら行 2539〜2580 = 60.94〜61.94 mm。帯の開始 = 中央 px − 幅 px / 2 を四捨五入）。矩形が帯と交わらなければ切れ目なし（警告）。
+# "rect_center" = ベタ塗り矩形の中央（旧仕様）。
+# cut_through_existing: true = ラフト層では帯（矩形の X 範囲）の全画素を 0 にする（OR の後に帯を消す。サポートの足も
+# 切れる。造形に支障なしとの判断）。false = ラフト部分だけ切り、元の画素（足）は残す（旧仕様）。
+# 外接矩形は入力画像（Erode / マスク / Dilate 前）で取る（Dilate で広がる最大 17 px ≒ 0.4 mm は margin 5 mm に比べ無視できる）。
+# ラフト層の露光・待機・リフトは変えない（[exposure] / [[lift.ranges]] のとおり。層 0〜19 は長い待機と 15 / 12 mm リフトのまま）。
+enabled = true
+layer = 0
+# thickness_mm = 0.5   # 層数の代わりに厚さで指定するとき（layers と同時には書けない）
+layers = 3       # ラフトの層数（3 層 = 0.15 mm）
+margin_mm = 5.0
+cut_width_mm = 1.0    # 42 px = 1.008 mm（行 2539〜2580）。prep の [placement.center_keepout] cut_width_mm と一致させる
+cut_axis = "x"
+cut_position = "display_center"
+cut_through_existing = true
+shape = "bbox"
+
+[exposure]
+# ステップ 3: 露光時間（M1400 S255 P<ms>;Exposure for Xs）。
+# 優先順位: first_layer（層 0 だけ）→ bottom_layers / transition（どちらが勝つかは overlap_priority）→ normal。
+# 同じ層に bottom_layers と transition の両方が当たるときどちらを使うか: "bottom" か "transition"。
+# 現行は Chitubox が傾斜（層 1〜10）を付けた後に UVtools スクリプトが層 0〜2 を 120 s に上書きしているので "bottom"。
+enabled = true
+overlap_priority = "bottom"
+
+[exposure.first_layer]
+# 層 0（1.png）だけの露光。bottom_layers / transition / normal より優先する。節が無ければ無効（層 0 も bottom_layers で決まる）。
+# 層 0 = 120 s、層 1〜2 = 100 s（bottom_layers）。
+# ヘッダの ;BottomLayerCount: は 1、;BottomExposureTime: は 120 になる（層 0 と露光が違う最初の層で数える UVtools の規則。
+# Klipper はヘッダのコメントを読まないので造形には影響しない。README「判断した点」）。
+enabled = true
+time_s = 120.0
+
+[exposure.bottom_layers]
+# 現行値: BottomExposureTime = 120 s、ExposureEndLayer = 2（層 0〜2）。層 0 は first_layer が優先する。
+enabled = true
+end_layer = 2
+time_s = 100.0   # 層 1〜2（層 0 は [exposure.first_layer] の 120 s）
+
+[exposure.transition]
+# 傾斜: 層 start_layer〜end_layer の露光を from_s → to_s へ線形に下げる。
+# 現行値: Chitubox の Transition Layers = 10（底 1 層 120 s、通常 16 s）。reference.gcode の実測
+# （層 1〜10 = 110.55, 101.09, 91.64, 82.18, 72.73, 63.27, 53.82, 44.36, 34.91, 25.45 s）に一致する式:
+#   step = (from_s - to_s) / (層数 + 1)、層 i = from_s - (i - start_layer + 1) * step を 0.01 s に四捨五入
+#   （from_s は start_layer の 1 つ下、to_s は end_layer の 1 つ上の層の露光。傾斜層は両端を含まない 11 等分の内分点）
+enabled = true
+start_layer = 1
+end_layer = 10
+# from_s = 100 s（層 2 の 100 s につなげる）。式の from_s は start_layer の 1 つ下（層 0）の露光として
+# 傾斜を引くので、層 1〜10 = 92.36, 84.73, 77.09, …, 23.64 s（step = 84/11 = 7.64 s）。層 1〜2 は bottom_layers（100 s）が勝ち、
+# 実際に使われるのは層 3〜10 = 77.09, 69.45, 61.82, 54.18, 46.55, 38.91, 31.27, 23.64 s（層 2 → 3 は 100 → 77.09 s）。
+from_s = 100.0
+to_s = 16.0
+
+[exposure.normal]
+# bottom_layers にも transition にも該当しない層の露光。
+# 現行値: 通常露光 16 s（Chitubox 側の設定。.goo ヘッダ）。現行スクリプトは触っていない（Chitubox が 16 s を入れていたため）。
+# PrusaSlicer 経由の入力には PrusaSlicer の既定 10 s が入っているので、ここで 16 s にそろえる。不要なら enabled = false。
+enabled = true
+time_s = 16.0
+
+[lift]
+# ステップ 4・5: 待機（G4 P<ms>;Wait after lift / before cure / after cure）とリフト（各層の G1 Z<z> F<f>;Z Lift (1) と
+# G1 Z<z> F<f>;Retract (1)）を層範囲ごとに書き換える（旧形式の [wait] を書くとエラー）。
+# リフトはここで決める。PrusaSlicer 側の faded_layers や printer.ini のリフト値（printer_notes の BottomLiftHeight_* など）には
+# 依存しない（UVtools の printer_notes は底層／通常の 2 段しか表せず、下の 3 段が書けないため）。
+# 書き換え内容: Z Lift (1) の Z = 層の ;PositionZ + height_mm、F = lift_speed。Retract (1) の F = retract_speed（Z は層の Z のまま）。
+# 待機: 書いた項目だけ置き換える（無ければ挿入、0 なら行を消す = 待たない）。書かない項目は UVtools が書いた値のまま。
+# 範囲が重なる設定はエラー。どの範囲にも入らない層は警告を出してリフトも待機も UVtools が書いた値のまま。2 段目リフト（Z Lift (2)）のある入力はエラー。
+# M73 の R と ;PrintTime: にはモーター時間の増減（高さ / 速度 × 60 s を上昇・下降それぞれ、新旧の差）と待機の増減を足す。
+# ヘッダの ;BottomLiftHeight: / ;LiftHeight: / 速度は 2 段でしか表せないので触らない（リフトの真の値は各層の G1 行）。
+enabled = true
+
+# 高さ: 層 0 = 15 mm、層 1〜19 = 12 mm、層 20〜最終層 = 8 mm。速度・加速度・待機は下の各範囲の値
+# （層 0〜19 は上昇・下降とも F10（10 mm/min）。層 20 以降は下降を速くしてある）。
+# 各範囲: start_layer（0 始まり）、end_layer（省略または -1 で最終層）、height_mm（層の Z からの上昇量 [mm]）、
+#         lift_speed / retract_speed（G1 の F 値 [mm/min]。上昇 / 下降）、
+#         lift_acceleration / retract_acceleration（M204 S の値 [mm/s²]。上昇 / 下降の G1 の直前に、直前に出した値と違うときだけ入れる。
+#         省略または 0 で入れない）。加速度は S1 が基本（過去の印刷 gcode の大半と同じ）で、層 20 以降の下降だけ変えてある。
+#         Klipper は M204 の値を再起動まで持ち越すので、指定しないと前の印刷の値か printer.cfg の max_accel で動く。
+#         wait_after_lift_s（上がりきった所で待つ = Z Lift の後）/ wait_before_cure_s（下降の後、露光の前）/
+#         wait_after_cure_s（露光の後）[s]。省略で触らない、0 で待たない。
+#         待機の元の値（[wait] から移したとき）: 層 0〜19 = 5 / 30 / 10 s（ScriptCustomProcessing.cs の WaitTimeEndLayer = 19、WaitAfterLift = 5 s、
+#         WaitBeforeCure = 30 s、WaitAfterCure = 10 s）、層 20〜 = 0.5 / 12 / 0.5 s（Chitubox 側の設定。.goo ヘッダ。
+#         現行スクリプトは触っていない。PrusaSlicer 経由の入力には printer.ini の printer_notes 由来の 0 / 0.5 / 0 s が入っている）。
+#         いまの値は下の各範囲を見ること。
+[[lift.ranges]]
+# 層 0（1 層目）: 15 mm、待機 5 / 30 / 10 s
+start_layer = 0
+end_layer = 0
+height_mm = 15.0
+lift_speed = 10.0
+retract_speed = 10.0
+lift_acceleration = 1.0
+retract_acceleration = 1.0
+wait_after_lift_s = 5.0
+wait_before_cure_s = 30.0
+wait_after_cure_s = 10.0
+
+[[lift.ranges]]
+# 層 1〜19: 12 mm、待機 5 / 30 / 10 s
+start_layer = 1
+end_layer = 19
+height_mm = 12.0
+lift_speed = 10.0
+retract_speed = 10.0
+lift_acceleration = 1.0
+retract_acceleration = 1.0
+wait_after_lift_s = 5.0
+wait_before_cure_s = 30.0
+wait_after_cure_s = 10.0
+
+[[lift.ranges]]
+# 層 20〜最終層: 8 mm（現行 .goo の通常リフト）。下降 F120・加速度 25、待機 0.5 / 24 / 0.5 s
+start_layer = 20
+end_layer = -1
+height_mm = 8.0
+lift_speed = 10.0
+retract_speed = 120.0
+lift_acceleration = 1.0
+retract_acceleration = 25.0
+wait_after_lift_s = 0.5
+wait_before_cure_s = 24.0
+wait_after_cure_s = 0.5
+
+[thermal]
+# ステップ 4: max_exposure_s を超える M1400 を等分し、間に "M1400 S0;LED off for cooling" と
+# "G4 P<ms>;Wait Xs for cooling" を挿む（gcode_thermal_slicer.py と同じ分割・同じ書式）。
+# 現行値: MaxExposureTime = 16 s、CoolingTime = 16 s
+enabled = true
+max_exposure_s = 16.0   # 通常露光と同じ
+cooling_s = 16.0
+
+[drain]
+# 印刷終了時の引き抜き（試験用 gcode drain_test.gcode で確認済みの動き）:
+# 最終層の後、gcode 末尾の PRINT_END の直前に入れる（PRINT_END はヒーターを切り、10 mm/s で上げるので、その前に加温したまま済ませる）。
+# 最終層の Z から 液面 + 誤差 + 余裕 だけ、step_mm ずつ F speed で上げ、1 回ごとに 移動時間 × pause_ratio 止める。上げ切ったら drip_s 止めて液を落とす。
+# 最終層では部品の先端が FEP のすぐ上にあるので、モデルの高さに依らずこの距離で先端が液面を抜ける。最終層の剥がしも同じ F1 で行う。
+# Z は絶対座標で書く。M73 R / ;PrintTime: / 末尾の estimated printing time にこの時間を足す。
+# 節が無ければ無効。PRINT_END が無い・既に入っている・上げ切った Z が ;MachineZ: を超えるときはエラー（そのプレートは出力しない）。
+enabled = true
+resin_level_mm = 30.0       # FEP から液面まで [mm]（液量を変えたらここを直す）
+resin_level_tol_mm = 5.0    # 液面の誤差 [mm]（±5）
+clear_margin_mm = 5.0       # 液面の最大から先端が離れる余裕 [mm]（仮。試験で良好）→ 30 + 5 + 5 = 40 mm
+step_mm = 0.5               # 1 回の移動量 [mm]（仮。中止・一時停止は移動と停止の 1 回分が終わってから効く = 最大 30 s 待つ）
+speed = 1.0                 # 引き抜きの G1 F [mm/min]（F1）
+pause_ratio = 1.0           # 1 回の停止 = 移動時間 × pause_ratio（F1 の 2 倍の時間をかける）
+drip_s = 300.0              # 上げ切った後の液切り [s]（仮。試験で良好）
+drip_chunk_s = 60.0         # 液切りの G4 を分ける長さ [s]
+acceleration = 1.0          # 引き抜きの前に入れる M204 S [mm/s²]（層 0〜19 のリフトと同じ S1。0 = 入れない）
+# 所要: 80 回 × (30 s + 30 s) + 300 s = 5100 s（85 分）
+
+[gcode]
+# ヘッダのコメント値（;BottomLayerCount: ;BottomExposureTime: ;ExposureTime: ;*WaitTime*: ;PrintTime: と末尾の
+# estimated printing time）を、UVtools が読み込み時に層から再計算する規則で書き直す（README 参照）。
+update_header = true
+# 各層の M73 R<残り分> を、露光・待機の増減分だけずらす（README 参照）。
+update_m73 = true
+
+[run]
+# 並列数。0 = CPU 数。
+workers = 0
